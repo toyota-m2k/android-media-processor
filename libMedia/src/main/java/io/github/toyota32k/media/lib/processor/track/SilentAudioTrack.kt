@@ -38,7 +38,6 @@ class SilentAudioTrack(
     companion object {
         const val SAMPLES_PER_FRAME = 1024                  // AAC 1フレームのサンプル数（チャネルあたり）
         private const val BYTES_PER_SHORT = 2
-        private const val TIMEOUT_DRAIN_US = 10_000L        // EOS送信後の encoder drain 待ち時間
     }
     private val logger = UtLog("T(S)", Processor.logger, this::class.java)
 
@@ -62,9 +61,9 @@ class SilentAudioTrack(
     private var mEmittedSampleFrames = 0L       // このrangeで生成したPCMフレーム数（チャネルあたりサンプル数）
     private var inputDone = false
     private var eosEncoder = false
-    private var noResponse = false
+    private val stallGuard = StallGuard()
 
-    override val done: Boolean get() = noResponse || (inputDone && eosEncoder)
+    override val done: Boolean get() = inputDone && eosEncoder
 
     override fun setup(muxer: SyncMuxer) {
         this.muxer = muxer
@@ -80,7 +79,7 @@ class SilentAudioTrack(
         logger.assertStrongly(mEncoder == null, "already opened")
         inputDone = false
         eosEncoder = false
-        noResponse = false
+        stallGuard.reset()
         mEmittedSampleFrames = 0L
         mRangeStartInputUs = startFromUS
         currentRangeStartPresentationTimeUs = presentationTimeUs
@@ -110,8 +109,10 @@ class SilentAudioTrack(
         if (drainEncoder()) {
             effected = true
         }
-        if (!effected && !done) {
-            noResponse = true
+        if (effected) {
+            stallGuard.reset()
+        } else if (!done && stallGuard.waitForProgress()) {
+            throw IllegalStateException("no response from the audio encoder.")
         }
         return effected
     }
@@ -139,8 +140,8 @@ class SilentAudioTrack(
 
         val idx = encoder.dequeueInputBuffer(0L /*immediate*/)
         if (idx < 0) {
-            // エンコーダーがバッファフル ... drainで進捗するので progress ありとして扱う
-            return true
+            // エンコーダーがバッファフル ... drainの処理に進む
+            return false
         }
         if (targetReached) {
             logger.debug("silence: reached the end of the range. sending EOS.")
@@ -173,8 +174,7 @@ class SilentAudioTrack(
         val encoder = mEncoder ?: return false
         var effected = false
         while (!eosEncoder) {
-            // EOS送信後は、エンコーダーの遅延で出力が空に見えることがあるため、少し待つ
-            val index = encoder.dequeueOutputBuffer(mBufferInfo, if (inputDone) TIMEOUT_DRAIN_US else 0L)
+            val index = encoder.dequeueOutputBuffer(mBufferInfo, 0L)
             when {
                 index == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                     return effected
@@ -196,7 +196,7 @@ class SilentAudioTrack(
                         encoder.releaseOutputBuffer(index, false)
                         continue
                     }
-                    muxer.writeSampleData(false, encoder.getOutputBuffer(index)!!, mBufferInfo)
+                    muxer.writeEncodedSampleData(false, encoder.getOutputBuffer(index)!!, mBufferInfo)
                     encoder.releaseOutputBuffer(index, false)
                 }
                 else -> {}

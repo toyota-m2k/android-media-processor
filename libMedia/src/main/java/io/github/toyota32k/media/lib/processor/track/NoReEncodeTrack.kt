@@ -30,7 +30,8 @@ class NoReEncodeTrack(inPath:IInputMediaFile, inputMetaData:MetaData, maxDuratio
         val startTime = extractor.sampleTime
         val endUs = rangeUs.actualEndUs(inputMetaData.durationUs)
         val maxDuration = if (maxDurationUs<=0 ) Long.MAX_VALUE else maxDurationUs
-        if (startTime == -1L || endUs <= startTime || presentationTimeUs >= maxDuration) {
+        val sampleTimeUs = toPresentationTimeUs(startTime)
+        if (startTime == -1L || endUs <= startTime || sampleTimeUs >= maxDuration) {
             done = true
         } else {
             bufferInfo.offset = 0
@@ -39,10 +40,10 @@ class NoReEncodeTrack(inPath:IInputMediaFile, inputMetaData:MetaData, maxDuratio
                 done = true
             } else {
                 effected = true
-                bufferInfo.presentationTimeUs = presentationTimeUs //sampleTimeUs - rangeUs.start
+                bufferInfo.presentationTimeUs = sampleTimeUs
                 bufferInfo.flags = if (extractor.sampleFlags and MediaExtractor.SAMPLE_FLAG_SYNC != 0) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
                 muxer.writeSampleData(video, buffer, bufferInfo)
-                presentationTimeUs = currentRangeStartPresentationTimeUs + extractor.sampleTime - currentRangeStartTimeUs
+                onSampleRead(sampleTimeUs)
                 extractor.advance()
             }
         }

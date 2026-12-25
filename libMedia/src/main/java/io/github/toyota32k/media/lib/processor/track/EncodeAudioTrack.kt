@@ -99,8 +99,16 @@ class EncodeAudioTrack(inPath:IInputMediaFile, inputMetaData: MetaData, maxDurat
     }
 
 
+    override fun decoderToEncoder(bufferInfo: MediaCodec.BufferInfo): Boolean {
+        // エンコーダーがバッファフルで書き込めなかったデータが残っていれば、先に書き込む。
+        // デコーダーが EOS に達した後は、transformAndTransfer() が呼ばれないので、ここで書き込まないと末尾が欠ける。
+        val fed = formatDetected && !eosDecoder && feedEncoder()
+        return super.decoderToEncoder(bufferInfo) || fed
+    }
+
     override fun transformAndTransfer(index: Int, bufferInfo: MediaCodec.BufferInfo, eos: Boolean) {
         val decoder = mDecoder ?: throw IllegalStateException("decoder is already closed.")
+        ensureFormatDetected()
         val length = bufferInfo.size
         if (length > 0) {
             if(eos) {
@@ -115,13 +123,16 @@ class EncodeAudioTrack(inPath:IInputMediaFile, inputMetaData: MetaData, maxDurat
         feedEncoder()
     }
 
-    private fun feedEncoder() : Boolean {
+    private fun ensureFormatDetected() {
         if(!formatDetected) {
             // INFO_OUTPUT_FORMAT_CHANGEDを検出する前にデータが読み込まれた
             // このようなことは起きないと思うが念のため防衛しておく
             logger.warn("read data before INFO_OUTPUT_FORMAT_CHANGED")
             onDecoderOutputFormatChanged(outputTrackMediaFormat)
         }
+    }
+
+    private fun feedEncoder() : Boolean {
         val decoder = mDecoder ?: throw IllegalStateException("decoder is already closed.")
         val encoder = mEncoder ?: throw IllegalStateException("encoder is already closed.")
         val result = audioChannel.feedEncoder(decoder, encoder)

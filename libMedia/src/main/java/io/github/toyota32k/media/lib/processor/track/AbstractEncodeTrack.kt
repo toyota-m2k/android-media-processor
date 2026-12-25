@@ -15,6 +15,9 @@ import io.github.toyota32k.media.lib.types.RangeUs.Companion.formatAsUs
 import java.nio.ByteBuffer
 
 abstract class AbstractEncodeTrack(inPath:IInputMediaFile, inputMetaData: MetaData, maxDurationUs:Long, bufferSource: IBufferSource, report: Report, video:Boolean): AbstractBaseTrack(inPath, inputMetaData, maxDurationUs, bufferSource, report, video) {
+    private companion object {
+        const val NO_SAMPLE_LIMIT_MS = 1_000L
+    }
     protected var mDecoder: MediaCodec? = null
     protected var mEncoder: MediaCodec? = null
 
@@ -25,6 +28,8 @@ abstract class AbstractEncodeTrack(inPath:IInputMediaFile, inputMetaData: MetaDa
     protected var eosEncoder:Boolean = false
     protected var noResponse: Boolean = false
 
+    private val stallGuard = StallGuard()
+
     override val done: Boolean get() = !isAvailable || noResponse || (eosExtractor && eosDecoder && eosEncoder)
 
     override fun startRange(startFromUS: Long): Long {
@@ -32,12 +37,14 @@ abstract class AbstractEncodeTrack(inPath:IInputMediaFile, inputMetaData: MetaDa
         eosExtractor = false
         eosDecoder = false
         eosEncoder = false
+        stallGuard.reset()
         return super.startRange(startFromUS)
     }
 
     /**
      * Extractorからデータを読み込んで、Decoder（の inputBuffer）に書き出す。
      * Video/Audio 共通処理
+     * @return true: デコーダーに書き込んだ / false: 書き込まなかった（書き込み終わっている、または、デコーダーがバッファフル）
      */
     protected fun extractorToDecoder(rangeUs: RangeUs):Boolean {
         if (eosExtractor) return false
@@ -46,38 +53,55 @@ abstract class AbstractEncodeTrack(inPath:IInputMediaFile, inputMetaData: MetaDa
         val decoder = mDecoder ?: throw IllegalStateException("decoder is already closed.")
         val endUs = rangeUs.actualEndUs(inputMetaData.durationUs)
         val maxDuration = if (maxDurationUs<=0 ) Long.MAX_VALUE else maxDurationUs
-        if (startTime == -1L || endUs <= startTime || presentationTimeUs >= maxDuration) {
+        val sampleTimeUs = toPresentationTimeUs(startTime)
+        if (startTime == -1L || endUs <= startTime || sampleTimeUs >= maxDuration) {
             // 実際のEOSに達したか、要求範囲のEndに達した.
             // BUFFER_FLAG_END_OF_STREAM を書き込む
-            logger.info("Extractor: reached end of the range: ${startTime.formatAsUs()}")
-            eosExtractor = true
+            // これを送らないと、デコーダーやエンコーダーの内部に残っているデータが出力されず、末尾が欠けてしまう。
+            extracted = queueEndOfStream(decoder)
+            if (extracted) {
+                logger.info("Extractor: reached end of the range: ${startTime.formatAsUs()}")
+                eosExtractor = true
+            }
         } else {
             val inputBufferIdx = decoder.dequeueInputBuffer(BaseCodec.TIMEOUT_IMMEDIATE)
             if (inputBufferIdx < 0) {
                 // デコーダーがバッファフル ... デコーダーの処理に進む
                 logger.verbose("Extractor: no buffer in the decoder.")
-                extracted = true
             } else {
                 //  Decoderからバッファが取得できたら、Encoderからバッファーに読みだす
                 val inputBuffer = decoder.getInputBuffer(inputBufferIdx) as ByteBuffer
                 val sampleSize = extractor.readSampleData(inputBuffer, 0)
                 if (sampleSize > 0) {
-                    logger.verbose { "Extractor: read ${sampleSize.format3digits()} bytes at ${presentationTimeUs.formatAsUs()}" }
+                    logger.verbose { "Extractor: read ${sampleSize.format3digits()} bytes at ${sampleTimeUs.formatAsUs()}" }
                     bufferInfo.offset = 0
                     bufferInfo.size = sampleSize
-                    decoder.queueInputBuffer(inputBufferIdx, 0, sampleSize, presentationTimeUs, extractor.sampleFlags)
-                    presentationTimeUs = currentRangeStartPresentationTimeUs + extractor.sampleTime - currentRangeStartTimeUs
+                    decoder.queueInputBuffer(inputBufferIdx, 0, sampleSize, sampleTimeUs, extractor.sampleFlags)
+                    onSampleRead(sampleTimeUs)
                     extractor.advance()
                     extracted = true
                 } else {
                     // 本来は、↑の idx < 0 でチェックしているので、ここには入らないはず。
-                    // もし入ってきたら、dequeue した inputBufferだけは解放しておく。
-                    logger.error("Extractor: zero byte read. it may be eos.")
+                    // もし入ってきたら、dequeue した inputBufferを解放して、次のサンプルに進む。
+                    logger.error("Extractor: zero byte read. skip it.")
                     decoder.queueInputBuffer(inputBufferIdx, 0, 0, 0, 0)
+                    extractor.advance()
+                    extracted = true
                 }
             }
         }
         return extracted
+    }
+
+    /**
+     * デコーダーに EOS を書き込む。
+     * @return true: 書き込んだ / false: デコーダーがバッファフル（次の機会に再試行する）
+     */
+    private fun queueEndOfStream(decoder: MediaCodec): Boolean {
+        val index = decoder.dequeueInputBuffer(TIMEOUT_IMMEDIATE)
+        if (index < 0) return false
+        decoder.queueInputBuffer(index, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+        return true
     }
 
     /**
@@ -99,7 +123,7 @@ abstract class AbstractEncodeTrack(inPath:IInputMediaFile, inputMetaData: MetaDa
     /**
      * Decoder（のoutputSurface）からEncoder（の inputSurface）にデータを書き出す。
      */
-    protected fun decoderToEncoder(bufferInfo: MediaCodec.BufferInfo):Boolean {
+    protected open fun decoderToEncoder(bufferInfo: MediaCodec.BufferInfo):Boolean {
         val decoder = mDecoder ?: throw IllegalStateException("decoder is already closed.")
         var effected: Boolean = false
         while (!eosDecoder) {
@@ -165,6 +189,11 @@ abstract class AbstractEncodeTrack(inPath:IInputMediaFile, inputMetaData: MetaDa
                         eosEncoder = true
                         // muxer.stop() で終端されるので、これは不要（むしろ不正な動画ファイルができる恐れあり）らしい。by Copilot
                         // bufferInfo.set(0, 0, 0, bufferInfo.flags)
+                        if (bufferInfo.size > 0 && bufferInfo.flags.and(MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                            // 最後のデータに EOS フラグを付けてくるエンコーダーのために、データがあれば書き込んでおく。
+                            bufferInfo.flags = bufferInfo.flags.and(MediaCodec.BUFFER_FLAG_END_OF_STREAM.inv())
+                            muxer.writeEncodedSampleData(video, encoder.getOutputBuffer(index)!!, bufferInfo)
+                        }
                         encoder.releaseOutputBuffer(index, false)
                         return true
                     }
@@ -174,7 +203,7 @@ abstract class AbstractEncodeTrack(inPath:IInputMediaFile, inputMetaData: MetaDa
                         continue
                     }
                     logger.verbose {"Encoder: output:$index size=${bufferInfo.size} time=${bufferInfo.presentationTimeUs.formatAsUs()}"}
-                    muxer.writeSampleData(video, encoder.getOutputBuffer(index)!!, bufferInfo)
+                    muxer.writeEncodedSampleData(video, encoder.getOutputBuffer(index)!!, bufferInfo)
                     encoder.releaseOutputBuffer(index, false)
 
                     // TextureRender#drawImage (GLES20.glClear) でハングする不具合を回避する
@@ -203,10 +232,27 @@ abstract class AbstractEncodeTrack(inPath:IInputMediaFile, inputMetaData: MetaDa
                 effected = true
             }
         } while (decoded || encoded)
-        if (!effected) {
-            noResponse = true
+        if (effected) {
+            stallGuard.reset()
+        } else if (!done) {
+            waitForCodec()
         }
         return effected
     }
 
+    /**
+     * コーデックの処理が進むのを待つ。
+     * 待っても進まない場合に、そのまま終了すると、末尾の欠けた動画が「成功」として出力されてしまうのでエラーにする。
+     */
+    private fun waitForCodec() {
+        if (sampleCountInRange == 0 && eosExtractor) {
+            // Rangeの中にサンプルが１つもない場合、EOS に反応しないコーデックがあるかもしれないが、欠けるデータはないので終了してよい。
+            if (stallGuard.waitForProgress(NO_SAMPLE_LIMIT_MS)) {
+                logger.warn("no sample in the range, and no response from the codec.")
+                noResponse = true
+            }
+        } else if (stallGuard.waitForProgress()) {
+            throw IllegalStateException("no response from the ${if (video) "video" else "audio"} codec (eos: extractor=$eosExtractor, decoder=$eosDecoder, encoder=$eosEncoder)")
+        }
+    }
 }

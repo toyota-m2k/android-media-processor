@@ -137,6 +137,26 @@ class SyncMuxer(val outFile: IOutputMediaFile, containerFormat: ContainerFormat,
         }
     }
 
+    private var lastEncodedAudioTimeUs = -1L
+
+    /**
+     * 再エンコードしたデータを書き込む
+     *
+     * 音声のエンコーダーは、EOS を受け取ると、内部の遅延分だけ入力より後ろの時刻までデータを出力する。
+     * そのため、Rangeやファイルのつなぎ目では、次のデータの先頭（エンコーダーの遅延による無音部分）と時刻が重なる。
+     * 時刻が逆戻りすると muxer がエラーになるので、重なった分は捨てる。
+     */
+    internal fun writeEncodedSampleData(video: Boolean, byteBuf: ByteBuffer, bufferInfo: MediaCodec.BufferInfo) {
+        if (!video) {
+            if (bufferInfo.presentationTimeUs <= lastEncodedAudioTimeUs) {
+                logger.debug { "muxer: skip overlapped audio at ${bufferInfo.presentationTimeUs.formatAsUs()}" }
+                return
+            }
+            lastEncodedAudioTimeUs = bufferInfo.presentationTimeUs
+        }
+        writeSampleData(video, byteBuf, bufferInfo)
+    }
+
     /**
      * （Encoderから）muxerにデータを書き込む
      */

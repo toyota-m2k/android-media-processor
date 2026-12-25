@@ -85,10 +85,6 @@ class EncodeVideoTrack(inPath:IInputMediaFile, inputMetaData: MetaData, maxDurat
         val outputSurface = mOutputSurface ?: throw IllegalStateException("outputSurface is already closed.")
         val inputSurface = mInputSurface ?: throw IllegalStateException("inputSurface is already closed.")
 
-        if (eos) {
-            logger.debug("found eos")
-            eosDecoder = true
-        }
         val render = bufferInfo.size>0
         decoder.releaseOutputBuffer(index, render)
         if (render) {
@@ -96,6 +92,12 @@ class EncodeVideoTrack(inPath:IInputMediaFile, inputMetaData: MetaData, maxDurat
             outputSurface.drawImage()
             inputSurface.setPresentationTime(bufferInfo.presentationTimeUs * 1000)
             inputSurface.swapBuffers()
+        }
+        if (eos) {
+            // すべてのフレームを描画し終えたので、エンコーダーに EOS を通知し、内部に残っているデータを出力させる。
+            logger.debug("found eos")
+            mEncoder?.signalEndOfInputStream() ?: throw IllegalStateException("encoder is already closed.")
+            eosDecoder = true
         }
     }
     override fun finalize() {
